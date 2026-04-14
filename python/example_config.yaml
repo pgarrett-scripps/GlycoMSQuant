@@ -1,21 +1,13 @@
-# GlycoMSQuant configuration for glycosylation analysis
+# GlycoMSQuant configuration
 #
-# modifications: list of PTM states to quantify at each candidate site.
-#   Exactly one entry must have mass: null (the "Unmodified" state).
-#   Other entries define modification masses to match (in Da).
-#
-# mass_tolerance: tolerance in Da for matching observed mod masses to config entries.
-#
-# q_value_threshold: FDR threshold for filtering LFQ results.
-#
-# site_filter_regex: optional regex applied to the protein sequence to restrict
-#   candidate sites. Set to null to use all candidate residue positions.
-#   Example: "(N[^P][S|T])" restricts to N-linked glycosylation sequon motifs.
-#
-# sum_intensities_across_samples: if true, sum intensities across all samples
-#   before computing proportions (one value per peptide group). If false, compute
-#   proportions independently per sample then aggregate.
+# I/O paths
+sage_dirs:
+  - /path/to/sage/output
 
+output_dir: ./results
+
+# Modifications to quantify.
+# Exactly one entry must have mass: null (the "Unmodified" state).
 modifications:
   - name: "Unmodified"
     mass: null
@@ -24,7 +16,33 @@ modifications:
   - name: "HexNAc"
     mass: 203.079
 
-mass_tolerance: 0.01
-q_value_threshold: 0.01
-site_filter_regex: null
-sum_intensities_across_samples: true
+# Analysis parameters
+mass_tolerance: 0.01              # Da tolerance for matching mod masses
+q_value_threshold: 0.01           # FDR filter for LFQ results
+site_filter_regex: null           # Optional regex on protein sequence, e.g. "(N[^P][S|T])"
+sum_intensities_across_samples: true  # true=sum then proportion; false=per-sample proportions
+
+# Optional: comparison between experimental conditions.
+# Omit this entire section to produce only the aggregated site_quantification.tsv.
+# When present, per-condition site tables and pairwise comparison tables are generated.
+#
+# comparison:
+#   conditions:
+#     - name: "Control"
+#       samples:                        # biological/sample replicates
+#         - name: "Bio_rep1"
+#           technical_replicates:       # mzML file names (columns in lfq.tsv) to average
+#             - "ctrl_bio1_tech1.mzML"
+#             - "ctrl_bio1_tech2.mzML"
+#         - name: "Bio_rep2"
+#           technical_replicates:
+#             - "ctrl_bio2_tech1.mzML"
+#     - name: "Treatment"
+#       samples:
+#         - name: "Bio_rep1"
+#           technical_replicates:
+#             - "treat_bio1_tech1.mzML"
+#         - name: "Bio_rep2"
+#           technical_replicates:
+#             - "treat_bio2_tech1.mzML"
+#             - "treat_bio2_tech2.mzML"
