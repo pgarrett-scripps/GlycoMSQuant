@@ -1,0 +1,26 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "glycomsquant"
+version = "0.1.0"
+description = "PTM site quantification from Sage LFQ output"
+requires-python = ">=3.12"
+license = "Apache-2.0"
+dependencies = [
+    "sagerpy",
+    "polars",
+    "pyyaml",
+]
+
+[project.scripts]
+glycomsquant = "glycomsquant.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/glycomsquant"]
+
+[project.optional-dependencies]
+dev = [
+    "pytest",
+]
