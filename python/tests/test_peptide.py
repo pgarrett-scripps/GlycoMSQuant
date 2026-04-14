@@ -1,5 +1,7 @@
 """Tests for peptide parsing."""
 
+from pathlib import Path
+
 from glycomsquant.peptide import (
     ModInPeptide,
     build_static_mod_lookup,
@@ -71,6 +73,8 @@ class TestStripStaticMods:
 class TestGetModStateAtPosition:
     def _make_config(self) -> QuantConfig:
         return QuantConfig(
+            sage_dirs=(Path("/tmp"),),
+            output_dir=Path("/tmp"),
             modifications=(
                 ModificationDef(name="Unmodified", mass=None),
                 ModificationDef(name="Deamidation", mass=2.988),
@@ -80,6 +84,7 @@ class TestGetModStateAtPosition:
             q_value_threshold=0.01,
             site_filter_regex=None,
             sum_intensities_across_samples=True,
+            comparison=None,
         )
 
     def test_matching_mod(self):

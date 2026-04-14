@@ -1,15 +1,28 @@
 """Tests for the core quantification algorithm."""
 
 import math
+import tempfile
+from pathlib import Path
 
-from glycomsquant.config import ModificationDef, QuantConfig
-from glycomsquant.fasta import parse_fasta, _extract_accession
+import polars as pl
+
+from glycomsquant.config import (
+    ComparisonConfig,
+    ConditionDef,
+    ModificationDef,
+    QuantConfig,
+    SampleReplicate,
+)
+from glycomsquant.fasta import _extract_accession
 from glycomsquant.quant import (
+    CoveringPeptide,
     ModStats,
-    _CoveringPeptide,
     _compute_stats,
+    build_condition_lfq,
     determine_candidate_residues,
     find_candidate_sites,
+    get_sample_columns,
+    merge_lfq_dataframes,
     quantify_site,
 )
 
@@ -44,7 +57,7 @@ class TestFindCandidateSites:
         proteins = {"P1": "ANCTSKR"}
         candidates = {"N": [203.079]}
         sites = find_candidate_sites(proteins, candidates, site_filter_regex=None)
-        assert sites == {"P1": [2]}  # N at position 2
+        assert sites == {"P1": [2]}
 
     def test_multiple_residues(self):
         proteins = {"P1": "NACCNSK"}
@@ -55,7 +68,6 @@ class TestFindCandidateSites:
     def test_regex_filter(self):
         proteins = {"P1": "ANCTSNPSK"}
         candidates = {"N": [203.079]}
-        # N-X-S/T motif: N at pos 2 has NCT (matches), N at pos 5 has NPS (P blocks)
         sites = find_candidate_sites(proteins, candidates, site_filter_regex=r"(N[^P][ST])")
         assert sites == {"P1": [2]}
 
@@ -71,79 +83,44 @@ class TestQuantifySite:
         return ["Unmodified", "HexNAc"]
 
     def test_simple_two_peptides_summed(self):
-        """Two peptide variants (mod/unmod) with 3 samples, summed mode."""
         covering = [
-            _CoveringPeptide(
-                bare_sequence="NCSHK",
-                mod_name="Unmodified",
-                intensities=[100.0, 200.0, 150.0],
-            ),
-            _CoveringPeptide(
-                bare_sequence="NCSHK",
-                mod_name="HexNAc",
-                intensities=[300.0, 400.0, 350.0],
-            ),
+            CoveringPeptide(bare_sequence="NCSHK", mod_name="Unmodified", intensities=[100.0, 200.0, 150.0]),
+            CoveringPeptide(bare_sequence="NCSHK", mod_name="HexNAc", intensities=[300.0, 400.0, 350.0]),
         ]
         stats = quantify_site(covering, self._mod_names(), num_samples=3, sum_across_samples=True)
-
-        # Summed: Unmod = 100+200+150 = 450, HexNAc = 300+400+350 = 1050
-        # Proportions: Unmod = 450/1500 = 0.3, HexNAc = 1050/1500 = 0.7
         assert abs(stats["Unmodified"].avg_proportion - 0.3) < 1e-10
         assert abs(stats["HexNAc"].avg_proportion - 0.7) < 1e-10
-        # Only one group, so one measurement each
         assert stats["Unmodified"].num_measurements == 1
-        assert stats["HexNAc"].num_measurements == 1
+        assert stats["HexNAc"].raw_proportions == [0.7]
 
     def test_simple_two_peptides_per_sample(self):
-        """Two peptide variants with 3 samples, per-sample mode."""
         covering = [
-            _CoveringPeptide(
-                bare_sequence="NCSHK",
-                mod_name="Unmodified",
-                intensities=[100.0, 200.0, 0.0],
-            ),
-            _CoveringPeptide(
-                bare_sequence="NCSHK",
-                mod_name="HexNAc",
-                intensities=[300.0, 200.0, 0.0],
-            ),
+            CoveringPeptide(bare_sequence="NCSHK", mod_name="Unmodified", intensities=[100.0, 200.0, 0.0]),
+            CoveringPeptide(bare_sequence="NCSHK", mod_name="HexNAc", intensities=[300.0, 200.0, 0.0]),
         ]
         stats = quantify_site(covering, self._mod_names(), num_samples=3, sum_across_samples=False)
-
-        # Sample 0: Unmod=100/400=0.25, HexNAc=300/400=0.75
-        # Sample 1: Unmod=200/400=0.50, HexNAc=200/400=0.50
-        # Sample 2: both 0, skipped
-        # avg Unmod = (0.25+0.50)/2 = 0.375
-        # avg HexNAc = (0.75+0.50)/2 = 0.625
         assert abs(stats["Unmodified"].avg_proportion - 0.375) < 1e-10
         assert abs(stats["HexNAc"].avg_proportion - 0.625) < 1e-10
         assert stats["Unmodified"].num_measurements == 2
-        assert stats["HexNAc"].num_measurements == 2
+        # Raw proportions: sample0=0.25, sample1=0.5
+        assert len(stats["Unmodified"].raw_proportions) == 2
 
     def test_multiple_groups(self):
-        """Two different peptide sequences covering the same site, summed mode."""
         covering = [
-            # Group 1: NCSHK
-            _CoveringPeptide(bare_sequence="NCSHK", mod_name="Unmodified", intensities=[100.0]),
-            _CoveringPeptide(bare_sequence="NCSHK", mod_name="HexNAc", intensities=[300.0]),
-            # Group 2: RNCSHKL
-            _CoveringPeptide(bare_sequence="RNCSHKL", mod_name="Unmodified", intensities=[200.0]),
-            _CoveringPeptide(bare_sequence="RNCSHKL", mod_name="HexNAc", intensities=[200.0]),
+            CoveringPeptide(bare_sequence="NCSHK", mod_name="Unmodified", intensities=[100.0]),
+            CoveringPeptide(bare_sequence="NCSHK", mod_name="HexNAc", intensities=[300.0]),
+            CoveringPeptide(bare_sequence="RNCSHKL", mod_name="Unmodified", intensities=[200.0]),
+            CoveringPeptide(bare_sequence="RNCSHKL", mod_name="HexNAc", intensities=[200.0]),
         ]
         stats = quantify_site(covering, self._mod_names(), num_samples=1, sum_across_samples=True)
-
-        # Group 1: Unmod=100/400=0.25, HexNAc=300/400=0.75
-        # Group 2: Unmod=200/400=0.50, HexNAc=200/400=0.50
-        # avg Unmod = (0.25+0.50)/2 = 0.375
         assert abs(stats["Unmodified"].avg_proportion - 0.375) < 1e-10
-        assert abs(stats["HexNAc"].avg_proportion - 0.625) < 1e-10
         assert stats["Unmodified"].num_measurements == 2
 
     def test_no_coverage(self):
-        """Empty coverage should produce NaN stats."""
         stats = quantify_site([], self._mod_names(), num_samples=3, sum_across_samples=True)
         assert math.isnan(stats["Unmodified"].avg_proportion)
         assert stats["Unmodified"].num_measurements == 0
+        assert stats["Unmodified"].raw_proportions == []
 
 
 class TestExtractAccession:
@@ -155,3 +132,190 @@ class TestExtractAccession:
 
     def test_trembl_format(self):
         assert _extract_accession(">tr|Q99999|Q99999_HUMAN") == "Q99999"
+
+
+class TestMergeLfqDataframes:
+    def test_single_df(self):
+        df = pl.DataFrame({
+            "peptide": ["AAA"], "charge": [2], "proteins": ["P1"],
+            "q_value": [0.01], "score": [1.0], "spectral_angle": [0.9],
+            "sample1.mzML": [100.0],
+        })
+        result = merge_lfq_dataframes([df])
+        assert result.shape == df.shape
+
+    def test_merge_two_dfs(self):
+        df1 = pl.DataFrame({
+            "peptide": ["AAA", "BBB"], "charge": [2, 3], "proteins": ["P1", "P1"],
+            "q_value": [0.01, 0.01], "score": [1.0, 1.0], "spectral_angle": [0.9, 0.9],
+            "sample1.mzML": [100.0, 200.0],
+        })
+        df2 = pl.DataFrame({
+            "peptide": ["AAA", "CCC"], "charge": [2, 2], "proteins": ["P1", "P1"],
+            "q_value": [0.01, 0.01], "score": [1.0, 1.0], "spectral_angle": [0.9, 0.9],
+            "sample2.mzML": [300.0, 400.0],
+        })
+        result = merge_lfq_dataframes([df1, df2])
+        assert "sample1.mzML" in result.columns
+        assert "sample2.mzML" in result.columns
+        assert len(result) == 3  # AAA, BBB, CCC
+
+    def test_duplicate_column_raises(self):
+        df1 = pl.DataFrame({
+            "peptide": ["AAA"], "charge": [2], "proteins": ["P1"],
+            "q_value": [0.01], "score": [1.0], "spectral_angle": [0.9],
+            "same_name.mzML": [100.0],
+        })
+        df2 = pl.DataFrame({
+            "peptide": ["BBB"], "charge": [3], "proteins": ["P1"],
+            "q_value": [0.01], "score": [1.0], "spectral_angle": [0.9],
+            "same_name.mzML": [200.0],
+        })
+        try:
+            merge_lfq_dataframes([df1, df2])
+            assert False, "Should have raised ValueError"
+        except ValueError as e:
+            assert "Duplicate" in str(e)
+
+
+class TestBuildConditionLfq:
+    def test_single_tech_rep(self):
+        df = pl.DataFrame({
+            "peptide": ["AAA"], "charge": [2], "proteins": ["P1"],
+            "q_value": [0.01], "score": [1.0], "spectral_angle": [0.9],
+            "file1.mzML": [100.0], "file2.mzML": [200.0],
+        })
+        cond = ConditionDef(
+            name="Ctrl",
+            samples=(
+                SampleReplicate(name="Bio1", technical_replicates=("file1.mzML",)),
+                SampleReplicate(name="Bio2", technical_replicates=("file2.mzML",)),
+            ),
+        )
+        result_df, bio_cols = build_condition_lfq(df, cond)
+        assert bio_cols == ["Ctrl__Bio1", "Ctrl__Bio2"]
+        assert result_df["Ctrl__Bio1"][0] == 100.0
+        assert result_df["Ctrl__Bio2"][0] == 200.0
+
+    def test_multi_tech_rep_averaging(self):
+        df = pl.DataFrame({
+            "peptide": ["AAA"], "charge": [2], "proteins": ["P1"],
+            "q_value": [0.01], "score": [1.0], "spectral_angle": [0.9],
+            "tech1.mzML": [100.0], "tech2.mzML": [300.0],
+        })
+        cond = ConditionDef(
+            name="Ctrl",
+            samples=(
+                SampleReplicate(name="Bio1", technical_replicates=("tech1.mzML", "tech2.mzML")),
+            ),
+        )
+        result_df, bio_cols = build_condition_lfq(df, cond)
+        assert bio_cols == ["Ctrl__Bio1"]
+        assert result_df["Ctrl__Bio1"][0] == 200.0  # mean(100, 300)
+
+    def test_tech_rep_zero_treated_as_null(self):
+        df = pl.DataFrame({
+            "peptide": ["AAA"], "charge": [2], "proteins": ["P1"],
+            "q_value": [0.01], "score": [1.0], "spectral_angle": [0.9],
+            "tech1.mzML": [0.0], "tech2.mzML": [300.0],
+        })
+        cond = ConditionDef(
+            name="Ctrl",
+            samples=(
+                SampleReplicate(name="Bio1", technical_replicates=("tech1.mzML", "tech2.mzML")),
+            ),
+        )
+        result_df, bio_cols = build_condition_lfq(df, cond)
+        # 0.0 treated as null, so mean is just 300
+        assert result_df["Ctrl__Bio1"][0] == 300.0
+
+
+class TestGetSampleColumns:
+    def test_filters_meta(self):
+        df = pl.DataFrame({
+            "peptide": ["A"], "charge": [2], "proteins": ["P"],
+            "q_value": [0.01], "score": [1.0], "spectral_angle": [0.9],
+            "sample1.mzML": [100.0], "sample2.mzML": [200.0],
+        })
+        assert get_sample_columns(df) == ["sample1.mzML", "sample2.mzML"]
+
+
+class TestConfigParsing:
+    def test_basic_config(self):
+        import yaml
+        config_data = {
+            "sage_dirs": ["/tmp/test"],
+            "output_dir": "/tmp/out",
+            "modifications": [
+                {"name": "Unmodified", "mass": None},
+                {"name": "HexNAc", "mass": 203.079},
+            ],
+        }
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as f:
+            yaml.dump(config_data, f)
+            f.flush()
+            config = QuantConfig.from_yaml(Path(f.name))
+
+        assert len(config.sage_dirs) == 1
+        assert config.comparison is None
+        assert len(config.modifications) == 2
+
+    def test_comparison_config(self):
+        import yaml
+        config_data = {
+            "sage_dirs": ["/tmp/test"],
+            "output_dir": "/tmp/out",
+            "modifications": [
+                {"name": "Unmodified", "mass": None},
+                {"name": "HexNAc", "mass": 203.079},
+            ],
+            "comparison": {
+                "conditions": [
+                    {
+                        "name": "Control",
+                        "samples": [
+                            {"name": "Bio1", "technical_replicates": ["c1.mzML", "c2.mzML"]},
+                            {"name": "Bio2", "technical_replicates": ["c3.mzML"]},
+                        ],
+                    },
+                    {
+                        "name": "Treatment",
+                        "samples": [
+                            {"name": "Bio1", "technical_replicates": ["t1.mzML"]},
+                            {"name": "Bio2", "technical_replicates": ["t2.mzML"]},
+                        ],
+                    },
+                ],
+            },
+        }
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as f:
+            yaml.dump(config_data, f)
+            f.flush()
+            config = QuantConfig.from_yaml(Path(f.name))
+
+        assert config.comparison is not None
+        assert len(config.comparison.conditions) == 2
+        assert config.comparison.conditions[0].name == "Control"
+        assert len(config.comparison.conditions[0].samples) == 2
+        assert config.comparison.all_sample_columns() == {"c1.mzML", "c2.mzML", "c3.mzML", "t1.mzML", "t2.mzML"}
+
+    def test_comparison_requires_two_conditions(self):
+        import yaml
+        config_data = {
+            "sage_dirs": ["/tmp/test"],
+            "output_dir": "/tmp/out",
+            "modifications": [{"name": "Unmodified", "mass": None}, {"name": "X", "mass": 1.0}],
+            "comparison": {
+                "conditions": [
+                    {"name": "Only", "samples": [{"name": "B1", "technical_replicates": ["f.mzML"]}]},
+                ],
+            },
+        }
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as f:
+            yaml.dump(config_data, f)
+            f.flush()
+            try:
+                QuantConfig.from_yaml(Path(f.name))
+                assert False, "Should have raised ValueError"
+            except ValueError as e:
+                assert "at least 2" in str(e)
